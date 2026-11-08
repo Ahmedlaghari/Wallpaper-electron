@@ -1,0 +1,4 @@
+LIBRARY LiveWallpaperTAP
+EXPORTS
+    DllGetClassObject   PRIVATE
+    DllCanUnloadNow     PRIVATE
