@@ -1,6 +1,6 @@
 const {
     app, Tray, Menu, BrowserWindow, ipcMain,
-    dialog, Notification, screen, powerMonitor
+    dialog, Notification, screen, powerMonitor, desktopCapturer
 } = require("electron");
 const fs   = require("fs");
 const path = require("path");
@@ -11,6 +11,7 @@ const opentype = require("opentype.js");
 const { autoUpdater } = require("electron-updater");
 const clockRenderer = require("./clock-renderer");
 const fontCatalog   = require("./font-catalog");
+const taskbarStyle  = require("./taskbar-style");
 const execFileAsync = promisify(execFile);
 
 // ─── Paths ────────────────────────────────────────────────────────────────────
@@ -403,7 +404,7 @@ const OBSOLETE_CONFIG_KEYS = ["interval", "canvasWidth", "canvasHeight"];
 function getSettingsContext() {
     const primary = screen.getPrimaryDisplay();
     return {
-        config:         { ...clockRenderer.DEFAULTS, ...readConfig() },
+        config:         { ...clockRenderer.DEFAULTS, ...taskbarStyle.DEFAULTS, ...readConfig() },
         defaults:       clockRenderer.DEFAULTS,
         backgroundPath: readBackgroundPath(),
         fonts:          getFontList(),
@@ -421,6 +422,7 @@ ipcMain.handle("save-config", (_event, patch) => {
     const config = { ...readConfig(), ...(patch || {}) };
     OBSOLETE_CONFIG_KEYS.forEach(k => delete config[k]);
     writeConfig(config);
+    taskbarStyle.applyTaskbarStyle(config);
     startStaticUpdates();
     refreshLiveWallpaper();
     return true;
@@ -448,43 +450,99 @@ ipcMain.handle("set-live-enabled", async (_event, enabled) => {
     return getSettingsContext();
 });
 
-// The screen picker uses a snapshot so the picker window itself never hides
-// the pixel being sampled.  The renderer captures the screens while this
-// window is hidden, then asks us to stretch it over the virtual desktop.
-ipcMain.handle("prepare-screen-color-picker", () => {
-    if (!settingsWindow || settingsWindow.isDestroyed()) return null;
+// ─── Screen color picker ─────────────────────────────────────────────────────
+// The settings window hides, every monitor is captured, and one frameless
+// picker window per monitor shows that monitor's snapshot.  Using a window
+// per display (instead of stretching one window over the virtual desktop)
+// keeps the picker correct with mixed DPI scaling and any monitor layout.
+let colorPickSession = null;
 
-    settingsWindow.colorPickerBounds = settingsWindow.getBounds();
-    settingsWindow.colorPickerWasAlwaysOnTop = settingsWindow.isAlwaysOnTop();
-    settingsWindow.hide();
+async function pickScreenColor() {
+    if (colorPickSession) return colorPickSession.promise;
 
-    const displays = getSortedDisplays();
-    const virtualBounds = getVirtualBounds(displays);
-    return { virtualBounds, displays };
+    let resolve;
+    const promise = new Promise(r => { resolve = r; });
+    colorPickSession = { promise, windows: [], done: false };
+    const session = colorPickSession;
+
+    const finish = color => {
+        if (session.done) return;
+        session.done = true;
+        session.windows.forEach(w => { if (!w.isDestroyed()) w.destroy(); });
+        colorPickSession = null;
+        if (settingsWindow && !settingsWindow.isDestroyed()) {
+            settingsWindow.show();
+            settingsWindow.focus();
+        }
+        resolve(color || null);
+    };
+    session.finish = finish;
+
+    try {
+        if (settingsWindow && !settingsWindow.isDestroyed()) settingsWindow.hide();
+        // Give DWM a moment to repaint without the settings window.
+        await wait(250);
+
+        const displays = screen.getAllDisplays();
+        const maxW = Math.max(...displays.map(d => Math.round(d.bounds.width  * d.scaleFactor)));
+        const maxH = Math.max(...displays.map(d => Math.round(d.bounds.height * d.scaleFactor)));
+        const sources = await desktopCapturer.getSources({
+            types: ["screen"], thumbnailSize: { width: maxW, height: maxH }, fetchWindowIcons: false,
+        });
+
+        const cursor = screen.getCursorScreenPoint();
+        const cursorDisplay = screen.getDisplayNearestPoint(cursor);
+
+        displays.forEach((display, index) => {
+            const source = sources.find(src => String(src.display_id) === String(display.id)) ||
+                           (sources.length === displays.length ? sources[index] : null);
+            if (!source || source.thumbnail.isEmpty()) return;
+
+            const win = new BrowserWindow({
+                ...display.bounds,
+                frame: false, resizable: false, movable: false, minimizable: false, maximizable: false,
+                skipTaskbar: true, alwaysOnTop: true, show: false, hasShadow: false,
+                backgroundColor: "#000000", enableLargerThanScreen: true,
+                webPreferences: { nodeIntegration: true, contextIsolation: false },
+            });
+            win.setAlwaysOnTop(true, "screen-saver");
+            win.setMenu(null);
+            win.pickerImage = source.thumbnail.toDataURL();
+            win.webContents.once("did-finish-load", () => {
+                if (win.isDestroyed()) return;
+                win.webContents.send("picker-init", { image: win.pickerImage });
+            });
+            win.on("closed", () => finish(null));
+            win.loadFile("picker.html");
+            session.windows.push(win);
+            win.isCursorDisplay = display.id === cursorDisplay.id;
+            win.pickerBounds    = display.bounds;
+        });
+
+        if (!session.windows.length) throw new Error("No screens could be captured");
+    } catch (e) {
+        console.error("Screen color picker failed:", e);
+        finish(null);
+    }
+    return promise;
+}
+
+ipcMain.handle("pick-screen-color", () => pickScreenColor());
+
+// The picker page reports it has painted its snapshot; only then show it so
+// the user never sees a black flash.
+ipcMain.on("picker-ready", event => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return;
+    win.show();
+    // Windows can resize a window while moving it between monitors with
+    // different scaling; re-assert the exact bounds once it is visible.
+    win.setBounds(win.pickerBounds);
+    if (win.isCursorDisplay) win.focus();
 });
 
-ipcMain.handle("show-screen-color-picker", () => {
-    if (!settingsWindow || settingsWindow.isDestroyed()) return null;
-
-    const bounds = getVirtualBounds();
-    settingsWindow.setAlwaysOnTop(true, "screen-saver");
-    // Use content bounds so the renderer's (0, 0) is the actual virtual
-    // screen origin even though the settings window normally has a frame.
-    settingsWindow.setContentBounds(bounds);
-    settingsWindow.show();
-    settingsWindow.focus();
-    return bounds;
-});
-
-ipcMain.handle("finish-screen-color-picker", () => {
-    if (!settingsWindow || settingsWindow.isDestroyed()) return;
-
-    const bounds = settingsWindow.colorPickerBounds;
-    settingsWindow.setAlwaysOnTop(settingsWindow.colorPickerWasAlwaysOnTop === true);
-    if (bounds) settingsWindow.setBounds(bounds);
-    settingsWindow.show();
-    settingsWindow.focus();
-    settingsWindow.colorPickerBounds = null;
+ipcMain.on("picker-result", (_event, color) => {
+    if (colorPickSession) colorPickSession.finish(typeof color === "string" ? color : null);
 });
 
 // ─── Background / video ───────────────────────────────────────────────────────
@@ -948,7 +1006,12 @@ function reattachLiveWallpaperWindows() {
 
 // ─── Settings window ──────────────────────────────────────────────────────────
 function openSettings() {
-    if (settingsWindow) { settingsWindow.focus(); return; }
+    if (settingsWindow) {
+        if (settingsWindow.isMinimized()) settingsWindow.restore();
+        settingsWindow.show();
+        settingsWindow.focus();
+        return;
+    }
     settingsWindow = new BrowserWindow({
         width: 1120, height: 740,
         minWidth: 940, minHeight: 620,
@@ -1060,8 +1123,21 @@ function setupAutoUpdater() {
     setInterval(() => autoUpdater.checkForUpdates().catch(e => console.error(e)), 4 * 60 * 60 * 1000);
 }
 
+// ─── Single instance ──────────────────────────────────────────────────────────
+// Only one Live Wallpaper may run at a time. A second launch exits right away
+// and asks the running instance to bring up its settings window instead.
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+    app.exit(0);
+} else {
+    app.on("second-instance", () => {
+        if (app.isReady()) openSettings();
+    });
+}
+
 // ─── App ready ────────────────────────────────────────────────────────────────
 app.whenReady().then(async () => {
+    if (!gotSingleInstanceLock) return;
     console.log("App ready.");
     ensureConfigExists();
     configureWindowsStartup();
@@ -1081,6 +1157,12 @@ app.whenReady().then(async () => {
         startStaticUpdates();
     }
 
+    taskbarStyle.configure({
+        binDir:  app.isPackaged ? path.join(process.resourcesPath, "native") : path.join(__dirname, "native", "bin"),
+        dataDir: path.join(app.getPath("userData"), "taskbar"),
+    });
+    taskbarStyle.applyTaskbarStyle(readConfig());
+
     if (app.isPackaged) setupAutoUpdater();
 
     screen.on("display-added",           restartLiveWallpaperForDisplays);
@@ -1098,6 +1180,7 @@ app.whenReady().then(async () => {
 // Detach live windows before quitting so the desktop is left in a clean
 // state (otherwise WorkerW can keep showing a stale frame of the window).
 app.on("before-quit", () => {
+    taskbarStyle.restoreTaskbarStyle();
     stopLiveWallpaperMaintenance();
     const windowsToClose = [...liveWindows];
     liveWindows = [];

@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Pick a color</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body { width: 100%; height: 100%; overflow: hidden; background: #000; cursor: crosshair; user-select: none; }
+        #shot { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+
+        .loupe {
+            position: fixed; z-index: 2; pointer-events: none; display: none;
+            background: #141414; border: 1px solid #2e2e2e; border-radius: 10px; padding: 6px;
+            font: 12px "Segoe UI", system-ui, sans-serif; color: #ededed;
+        }
+        .lens { position: relative; }
+        .lens::after {   /* outlines the pixel that will be picked (11 px → 132 px, 12 px each) */
+            content: ""; position: absolute; left: 60px; top: 60px; width: 12px; height: 12px;
+            box-shadow: 0 0 0 1px #fff, 0 0 0 2px #000;
+        }
+        .loupe canvas { display: block; width: 132px; height: 132px; border-radius: 6px; image-rendering: pixelated; }
+        .loupe .row { display: flex; align-items: center; gap: 8px; padding: 6px 2px 0; }
+        .loupe .chip { width: 14px; height: 14px; border-radius: 4px; border: 1px solid rgba(255,255,255,.25); }
+        .loupe .hex { font-family: Consolas, "Cascadia Mono", monospace; letter-spacing: .5px; }
+
+        .hint {
+            position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 3; pointer-events: none;
+            background: #141414; border: 1px solid #2e2e2e; color: #bdbdbd;
+            padding: 7px 14px; border-radius: 8px; font: 12px "Segoe UI", system-ui, sans-serif;
+        }
+    </style>
+</head>
+<body>
+<img id="shot" alt="">
+<div class="hint">Click to pick a color · Esc or right-click to cancel</div>
+<div class="loupe" id="loupe">
+    <div class="lens"><canvas id="zoom" width="11" height="11"></canvas></div>
+    <div class="row"><span class="chip" id="chip"></span><span class="hex" id="hex">#000000</span></div>
+</div>
+
+<script>
+    const { ipcRenderer } = require("electron");
+    const shot  = document.getElementById("shot");
+    const loupe = document.getElementById("loupe");
+    const zoom  = document.getElementById("zoom").getContext("2d", { willReadFrequently: true });
+    const RADIUS = 5;              // 11×11 physical pixels in the loupe
+
+    let pixels = null;             // full-resolution snapshot pixels
+    let current = null;            // hex under the cursor
+    let sent = false;
+
+    function send(color) {
+        if (sent) return;
+        sent = true;
+        ipcRenderer.send("picker-result", color);
+    }
+
+    ipcRenderer.on("picker-init", (_e, { image }) => {
+        shot.onload = () => {
+            const c = document.createElement("canvas");
+            c.width = shot.naturalWidth; c.height = shot.naturalHeight;
+            const cx = c.getContext("2d", { willReadFrequently: true });
+            cx.drawImage(shot, 0, 0);
+            pixels = cx;
+            ipcRenderer.send("picker-ready");
+        };
+        shot.src = image;
+    });
+
+    // Window (CSS) coordinates → snapshot pixel coordinates.
+    function toImage(x, y) {
+        const sx = shot.naturalWidth  / window.innerWidth;
+        const sy = shot.naturalHeight / window.innerHeight;
+        return {
+            x: Math.min(shot.naturalWidth  - 1, Math.max(0, Math.floor(x * sx))),
+            y: Math.min(shot.naturalHeight - 1, Math.max(0, Math.floor(y * sy))),
+        };
+    }
+
+    function hexAt(px, py) {
+        const [r, g, b] = pixels.getImageData(px, py, 1, 1).data;
+        return "#" + [r, g, b].map(n => n.toString(16).padStart(2, "0")).join("");
+    }
+
+    function update(x, y) {
+        if (!pixels) return;
+        const p = toImage(x, y);
+        current = hexAt(p.x, p.y);
+
+        const size = RADIUS * 2 + 1;
+        zoom.imageSmoothingEnabled = false;
+        zoom.fillStyle = "#000";
+        zoom.fillRect(0, 0, size, size);
+        zoom.drawImage(pixels.canvas, p.x - RADIUS, p.y - RADIUS, size, size, 0, 0, size, size);
+
+        document.getElementById("chip").style.background = current;
+        document.getElementById("hex").textContent = current.toUpperCase();
+
+        // Keep the loupe on screen, flipping to the other side near edges.
+        loupe.style.display = "block";
+        const w = loupe.offsetWidth, h = loupe.offsetHeight, gap = 22;
+        const left = x + gap + w > window.innerWidth  ? x - gap - w : x + gap;
+        const top  = y + gap + h > window.innerHeight ? y - gap - h : y + gap;
+        loupe.style.left = left + "px";
+        loupe.style.top  = top + "px";
+    }
+
+    document.addEventListener("mousemove", e => update(e.clientX, e.clientY));
+    document.addEventListener("mousedown", e => {
+        if (e.button === 2) { send(null); return; }
+        if (e.button !== 0 || !pixels) return;
+        update(e.clientX, e.clientY);
+        send(current);
+    });
+    document.addEventListener("contextmenu", e => e.preventDefault());
+    document.addEventListener("keydown", e => {
+        if (e.key === "Escape") send(null);
+        if (e.key === "Enter" && current) send(current);
+    });
+</script>
+</body>
+</html>

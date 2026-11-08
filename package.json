@@ -6,7 +6,8 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "build": "electron-builder"
+    "build:native": "cmd /c native\\taskbar\\build.cmd",
+    "build": "npm run build:native && electron-builder"
   },
   "build": {
     "appId": "com.lagharibrothers.livewallpaper",
@@ -15,18 +16,31 @@
     "nodeGypRebuild": false,
     "files": [
       "**/*",
-      "!.claude{,/**}"
+      "!.claude{,/**}",
+      "!native{,/**}"
     ],
     "extraResources": [
       {
         "from": "fonts",
         "to": "fonts"
+      },
+      {
+        "from": "native/bin",
+        "to": "native"
       }
     ],
     "win": {
       "target": "nsis",
       "icon": "icon.png",
       "artifactName": "Live-Wallpaper-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Live Wallpaper"
     },
     "publish": {
       "provider": "github",

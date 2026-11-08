@@ -21,3 +21,6 @@ build/
 
 # Environment
 .env
+# Native build output (npm run build:native)
+native/bin/
+native/taskbar/obj/
